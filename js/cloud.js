@@ -25,6 +25,7 @@ import { planImport, writeEach, MAX_BATCH } from './lib/memberImport.js';
 import { pickName } from './lib/people.js';
 import { planRoutes } from './lib/route.js';
 import { planSave, applyChanges, baseOf, fieldLabels } from './lib/caseDiff.js';
+import { DRAFT_KEYS, draftRevoked } from './lib/drafts.js';
 import { isLiveCase, nextLoaded, mirrorRoutes, copyRoutes, phoneCopySync, freshenRoutes, ALL_LOADED } from './lib/liveCase.js';
 import { sendLog, TEXT_MAX } from './lib/logUpload.js';
 import { checkAccess } from './memberCheck.js';
@@ -261,10 +262,10 @@ function copyOf(c) {
 async function clearCopies(mail, root) {
   if (!mail || (await kv.get(OWNER)) !== mail) return 0;
   const gone = (await local.all('cases')).filter((c) => copyOf(c) && (!root || copyOf(c) === root)).map((c) => c.id);
+  const what = { ids: gone, root };
+  window.dispatchEvent(new CustomEvent('drafts-revoked', { detail: what })); // 編輯頁開著的話先停下來，才不會把清掉的草稿寫回去
   for (const id of gone) await Promise.all([local.delete('cases', id), local.deleteByCase('tracks', id), local.deleteByCase('points', id)]);
-  const draft = await kv.get('editorDraft'); // 編輯頁沒存完的草稿（js/views/editor.js）
-  const from = draft?.base?._sync?.source === 'cloud' && (draft.base._sync.root || 'cases');
-  if (draft && (gone.includes(draft.key) || (from && (!root || from === root)))) await kv.del('editorDraft');
+  for (const key of DRAFT_KEYS) if (draftRevoked(await kv.get(key), what)) await kv.del(key); // 編輯頁沒存完的草稿
   return gone.length;
 }
 

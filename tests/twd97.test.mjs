@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { wgs84ToTwd97, twd97ToWgs84, parseCoordinate, toDMS, distance } from '../js/lib/twd97.js';
+import { wgs84ToTwd97, twd97ToWgs84, parseCoordinate, toDMS, distance, nearTaiwan } from '../js/lib/twd97.js';
 
 // 參考值由 proj4（+proj=tmerc +lon_0=121 +k=0.9999 +x_0=250000 +ellps=GRS80）計算
 const refs = [
@@ -95,4 +95,14 @@ test('parseCoordinate 看不懂就回傳 null，不可以默默存成錯的位�
   assert.equal(parseCoordinate(`25°01'46.56"N 121°32'07.44"E 350`).source, 'dms');
   assert.equal(parseCoordinate(`25°01.776' 121°32.124'`).source, 'dms');
   assert.equal(parseCoordinate('25.0296° 121.5354°').source, 'dms');
+});
+
+test('parseCoordinate 漏打逗號或小數點太多，不猜是哪兩個數字', () => {
+  for (const s of ['25.03121.53', '25.0308121.5355', '25。03121。53', '25.01.46.56 121.32.07.44', '25.03, 121.53.5']) assert.equal(parseCoordinate(s), null, s);
+  assert.equal(parseCoordinate('TWD X:303657.Y:2769789').source, 'twd97'); // 句點當分隔的舊寫法照樣可以
+});
+
+test('nearTaiwan 包含本島與離島，打錯的座標不算', () => {
+  for (const [lat, lng] of [[25.03, 121.53], [21.9, 120.85], [22.05, 121.55], [24.44, 118.32], [26.37, 120.49], [23.57, 119.58]]) assert.equal(nearTaiwan(lat, lng), true, `${lat}, ${lng}`);
+  for (const [lat, lng] of [[25.03121, 53], [25.03, 12.53], [35.68, 139.76], [2.503, 121.53]]) assert.equal(nearTaiwan(lat, lng), false, `${lat}, ${lng}`);
 });

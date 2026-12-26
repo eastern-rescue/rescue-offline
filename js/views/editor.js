@@ -5,17 +5,18 @@ import { esc, toast, confirmBox, draftConflictBox } from '../ui.js';
 import { icon } from '../icons.js';
 import { db, kv } from '../db.js';
 import { validateCase, caseStatus, debriefForEdit, debriefForSave, tidySignalPoints } from '../lib/caseSchema.js';
-import { restoreDraft, fieldLabels } from '../lib/caseDiff.js';
+import { restoreDraft, fieldLabels, changedFields } from '../lib/caseDiff.js';
+import { DRAFT_KEYS, draftSlots, draftRevoked } from '../lib/drafts.js';
 import { getPath, setPath, tidy } from '../lib/path.js';
-import { parseCoordinate, wgs84ToTwd97 } from '../lib/twd97.js';
+import { parseCoordinate, wgs84ToTwd97, nearTaiwan } from '../lib/twd97.js';
 import { pickPoint, pickBounds } from '../mapPicker.js';
 import { TYPE_LABEL } from '../markers.js';
 import { KEY_POINTS } from '../lib/mapLabels.js';
 import { saveAndUpload, state as cloud } from '../cloud.js';
+import * as log from '../log.js';
 import { watchPhotos, PARTIAL_TEXT, personLabel, deletePhoto, setSensitive, photoImg, swapHtml, sensLabel, openLightbox, releaseUrls, pickAndUpload } from '../photos.js';
 
 const MARKER_TYPES = ['ipp', 'camp', 'cp', 'poi'];
-const DRAFT_KEY = 'editorDraft';
 
 // type: text | textarea | number | date | select | lines（一行一項）| coord | bbox | repeat
 const SECTIONS = [
@@ -173,9 +174,10 @@ const hasCoord = (o) => o?.lat != null && o?.lng != null;
 const coordValue = (o) => (hasCoord(o) ? `${o.lat}, ${o.lng}` : '');
 // 座標欄位下面的小字：有座標顯示 TWD97，沒有就顯示提示
 function coordNote(o, empty) {
-  if (!hasCoord(o)) return empty;
+  if (!hasCoord(o)) return { text: empty };
+  if (!nearTaiwan(o.lat, o.lng)) return { text: '這個座標不在台灣附近，請確認有沒有打錯', warn: true };
   const t = wgs84ToTwd97(o.lat, o.lng);
-  return `TWD97 ${Math.round(t.x)}, ${Math.round(t.y)}`;
+  return { text: `TWD97 ${Math.round(t.x)}, ${Math.round(t.y)}` };
 }
 
 function fieldHtml(f, draft, base = '') {
@@ -199,10 +201,11 @@ function fieldHtml(f, draft, base = '') {
     case 'coord': {
       const o = getPath(draft, path) || {};
       const empty = f.emptyHint || '未知可留空（之後可在地圖長按補上）';
+      const note = coordNote(o, empty);
       return `<div class="fld">${label}${f.desc ? `<small class="fld-desc">${esc(f.desc)}</small>` : ''}
         <div class="cl-row"><input type="text" ${common} value="${coordValue(o)}" placeholder="緯度, 經度 或 TWD97 X Y">
         <button class="btn small" type="button" data-pick="${esc(path)}" aria-label="在地圖上選點">${icon('pin')}</button></div>
-        <small data-empty="${esc(empty)}">${esc(coordNote(o, empty))}</small></div>`;
+        <small data-empty="${esc(empty)}" class="${note.warn ? 'warn' : ''}">${esc(note.text)}</small></div>`;
     }
     case 'bbox':
       return `<div class="fld">${label}<div class="cl-row"><input type="text" readonly value="${v ? esc(v.map((p) => p.join(', ')).join(' → ')) : '未設定'}">
@@ -260,7 +263,7 @@ const norm = (rec) => {
   return toSave(form);
 };
 let stopPhotos = null;
-let stopTaps = null;
+let leave = null; // 離開編輯頁時：把還沒讀的座標存進草稿，並拿掉監聽
 let renderToken = 0;
 
 export async function render(el, app) {
@@ -275,14 +278,19 @@ export async function render(el, app) {
     return;
   }
   const draftKey = editId || '__new';
-  const savedDraft = await kv.get(DRAFT_KEY);
+  const saved = await Promise.all(DRAFT_KEYS.map(kv.get));
   let draft = toForm(original || blankCase(template));
+  draft.meta.status = caseStatus(draft);
   let base = original; // 這份表單是從哪一版開始改的，儲存時只送和它不同的欄位；跟著草稿一起存
   // 從摘要頁的「編輯」按鈕進來時，打開對應的區塊（?sec=subject,clothing），照片則捲到照片區
   const wanted = (params.get('sec') || '').split(',').filter(Boolean);
   const openSections = new Set(wanted.length ? SECTIONS.map((sec, i) => (wanted.includes(sec.key) ? i : -1)).filter((i) => i >= 0) : [0]);
-  let restoreOffer = savedDraft?.key === draftKey && (!!savedDraft.bad?.length || JSON.stringify(savedDraft.data) !== JSON.stringify(draft));
-
+  // 草稿最多存兩份（js/lib/drafts.js）：mine 是這次改的，kept 是之前留下、還沒決定要不要還原的（也可能是別的案件的）
+  const opened = JSON.stringify(draft);
+  const hasEdits = (d) => d.key !== draftKey || !!d.bad?.length || !!d.unread?.length || JSON.stringify(d.data) !== opened;
+  let mine = null;
+  let kept = saved.filter((d) => d && hasEdits(d)).sort((a, b) => b.at - a.at); // 還原過的會排到前面，照時間排才會先丟掉較舊的
+  let closed = false; // 存完或失去權限後，不再寫草稿
 
   // 地圖選點的起始位置：搜索範圍中心，否則用已知的任一座標
   const nearPoint = () => {
@@ -306,17 +314,37 @@ export async function render(el, app) {
     t.setAttribute('aria-describedby', `${t.id}_err`);
     fld.insertAdjacentHTML('beforeend', `<span class="err-msg" id="${t.id}_err" role="alert">無法辨識座標，還沒存進去。請改成「25.0308, 121.5355」或「303657 2769789」這樣的格式，或把欄位清空。</span>`);
   };
-  // 只更新這一欄，不重畫整頁：失焦時重畫會換掉正要按的按鈕，那一下就沒反應
-  const refreshCoord = (t) => {
+  const clearErr = (t) => {
     const fld = t.closest('.fld');
-    const o = getPath(draft, t.dataset.path);
     fld.classList.remove('err');
     fld.querySelector('.err-msg')?.remove();
     t.removeAttribute('aria-invalid');
     t.removeAttribute('aria-describedby');
+  };
+  const setNote = (t, { text, warn = false }) => {
+    const note = t.closest('.fld').querySelector('[data-empty]');
+    note.textContent = text;
+    note.classList.toggle('warn', warn);
+  };
+  const emptyHint = (t) => t.closest('.fld').querySelector('[data-empty]').dataset.empty;
+  // 打字時就檢查格式：看得懂就顯示 TWD97 並拿掉紅字，還沒打完先給範例。紅字等離開欄位才出現，不在打字中途打斷；這裡不改草稿
+  const previewCoord = (t) => {
+    if (!t.value.trim()) {
+      clearErr(t);
+      return setNote(t, { text: emptyHint(t) });
+    }
+    const r = parseCoordinate(t.value);
+    if (r) clearErr(t);
+    else if (t.value === badText(t)) return showBadCoord(t);
+    if (t.closest('.fld').classList.contains('err')) return; // 還沒改好，紅字留著
+    setNote(t, r && nearTaiwan(r.lat, r.lng) ? coordNote(r) : { text: '格式例如 25.0308, 121.5355 或 303657 2769789' });
+  };
+  // 只更新這一欄，不重畫整頁：失焦時重畫會換掉正要按的按鈕，那一下就沒反應
+  const refreshCoord = (t) => {
+    const o = getPath(draft, t.dataset.path);
+    clearErr(t);
     t.value = t.defaultValue = coordValue(o);
-    const note = fld.querySelector('[data-empty]');
-    note.textContent = coordNote(o, note.dataset.empty);
+    setNote(t, coordNote(o, emptyHint(t)));
     draft.meta.status = caseStatus(draft); // 填了發現座標會變已尋獲
     const status = root.querySelector('[data-path="meta.status"]');
     if (status) status.value = draft.meta.status;
@@ -342,7 +370,40 @@ export async function render(el, app) {
 
   // 看不懂的座標也跟著草稿存，還原時才不會悄悄變回舊座標
   const badList = () => coordInputs().map((t) => ({ path: t.dataset.path, label: t.closest('.fld').querySelector('label').textContent, text: badText(t) })).filter((x) => x.text != null);
-  const saveDraft = () => kv.set(DRAFT_KEY, { key: draftKey, data: draft, base, bad: badList(), at: Date.now() });
+  let warned = false;
+  const storeDrafts = () => kv.setAll(draftSlots(mine, kept)).catch((e) => {
+    log.warn('草稿', '存不進手機', e.message);
+    if (!warned) toast('草稿存不進手機，可能是空間不足。離開這頁前請先按「儲存並上傳」', 6000);
+    warned = true;
+  });
+  const saveDraft = () => {
+    if (closed) return;
+    mine = { key: draftKey, data: draft, base, bad: badList(), unread: notRestored, at: Date.now() };
+    storeDrafts();
+  };
+  // 兩份草稿光看時間分不出來，列出改過哪些欄位
+  const draftSummary = (d) => {
+    try {
+      const paths = changedFields(norm(d.base || original || blankCase(template)), norm(d.data)).filter((c) => c.path.join('.') !== 'meta.updated');
+      const names = [...new Set([...fieldLabels(paths), ...(d.bad || []).map((b) => b.label)])];
+      return names.length ? `改過：${names.slice(0, 4).join('、')}${names.length > 4 ? '等' : ''}` : '';
+    } catch {
+      return ''; // 舊版存的草稿格式不同，只列時間
+    }
+  };
+  const offersHtml = () => {
+    const offers = kept.filter((d) => d.key === draftKey);
+    if (!offers.length) return '';
+    return `<div class="banner"><div style="flex:1;min-width:0">有沒存完的草稿：
+      ${offers.map((d) => {
+        const when = new Date(d.at).toLocaleString('zh-TW', { hour12: false });
+        const i = kept.indexOf(d);
+        return `<div class="draft-offer"><b>${when}</b><br>${esc(draftSummary(d))}
+          <div class="btn-row" style="margin-top:8px"><button class="btn small primary" data-restore="${i}" aria-label="還原草稿 ${when}">還原草稿</button><button class="btn small" data-discard="${i}" aria-label="捨棄草稿 ${when}">捨棄</button></div></div>`;
+      }).join('')}
+      ${kept.length > 1 ? '<p class="small" style="margin-top:8px">手機最多留兩份草稿。如果都不還原就直接改表單，較舊的一份離開後不會留下。</p>' : ''}
+    </div></div>`;
+  };
 
   // 監聽器掛在自己的容器上，換頁時隨容器一起丟掉
   const root = document.createElement('div');
@@ -356,8 +417,8 @@ export async function render(el, app) {
       <div class="stack editor">
         <h1 style="font-size:1.3rem">${original ? `編輯：${esc(original.meta.name)}` : '新增案件'}</h1>
         ${original ? `<p class="muted small">案件代號：<span class="mono">${esc(original.id)}</span></p>` : ''}
-        ${restoreOffer ? `<div class="banner">有上次未儲存的草稿（${new Date(savedDraft.at).toLocaleString('zh-TW', { hour12: false })}）。<div class="btn-row" style="margin-top:8px"><button class="btn small primary" id="restore">還原草稿</button><button class="btn small" id="discard">捨棄</button></div></div>` : ''}
-        ${notRestored.length ? `<div class="banner" role="alert"><div>草稿裡有看不懂的座標，沒有還原。請確認這些欄位的座標：<ul>${notRestored.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>` : ''}
+        <div id="draftOffers">${offersHtml()}</div>
+        ${notRestored.length ? `<div class="banner" role="alert"><div>草稿裡有看不懂的座標，沒有還原。請確認這些欄位的座標：<ul>${notRestored.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><button class="btn small" id="unreadOk">都確認好了</button></div></div>` : ''}
         ${SECTIONS.map(
           (s, si) => `<details class="card" data-sec="${si}" ${openSections.has(si) ? 'open' : ''}>
             <summary><h2 style="display:inline">${esc(s.title)}</h2></summary>
@@ -423,15 +484,35 @@ export async function render(el, app) {
   draw();
   // iPhone 點按鈕時，正在打字的欄位不一定會失焦。在任何按鈕、分頁處理點擊之前先把座標讀進草稿，免得重畫或換頁時不見
   if (token === renderToken) {
-    const onTap = (e) => {
-      const typed = coordInputs().filter((t) => t !== e.target && t.value !== (badText(t) ?? t.defaultValue));
+    const readTyped = (except) => {
+      if (closed) return;
+      const typed = coordInputs().filter((t) => t !== except && t.value !== (badText(t) ?? t.defaultValue));
       if (!typed.length) return;
       typed.forEach(readCoord);
       saveDraft();
     };
-    stopTaps?.();
+    const onTap = (e) => readTyped(e.target);
+    // 失去權限時草稿已經從手機清掉，這頁開著的也不能留、不能再寫回去
+    const onRevoked = ({ detail }) => {
+      kept = kept.filter((d) => !draftRevoked(d, detail));
+      if (!draftRevoked({ key: draftKey, base }, detail)) {
+        root.querySelector('#draftOffers').innerHTML = offersHtml();
+        return;
+      }
+      closed = true;
+      mine = null;
+      stopPhotos?.();
+      stopPhotos = null;
+      el.innerHTML = '<div class="card empty"><p>這個帳號不能再看這個案件，手機上的內容和草稿已清除</p><a class="btn" href="#/list">回案件目錄</a></div>';
+    };
+    leave?.();
     document.addEventListener('click', onTap, true);
-    stopTaps = () => document.removeEventListener('click', onTap, true);
+    window.addEventListener('drafts-revoked', onRevoked);
+    leave = () => {
+      readTyped(); // 用返回手勢離開時不會有點擊
+      document.removeEventListener('click', onTap, true);
+      window.removeEventListener('drafts-revoked', onRevoked);
+    };
   }
   if (original && token === renderToken) {
     stopPhotos?.();
@@ -493,7 +574,7 @@ export async function render(el, app) {
     const path = t.dataset.path;
     if (!path) return;
     const type = t.dataset.type;
-    if (type === 'coord') return; // 離開欄位時再解析
+    if (type === 'coord') return previewCoord(t); // 離開欄位時才存進草稿
     let v = t.value;
     if (type === 'number') v = v === '' ? null : Number(v);
     if (type === 'lines') v = v.split('\n');
@@ -559,33 +640,41 @@ export async function render(el, app) {
       return draw();
     }
 
-    if (b.id === 'restore') {
-      const from = { draft: savedDraft.data, base: savedDraft.base, current: original, norm };
+    if (b.dataset.restore) {
+      const picked = kept[+b.dataset.restore];
+      const from = { draft: picked.data, base: picked.base, current: original, norm };
       let restored = restoreDraft(from);
-      const conflict = restored.conflicts.length > 0;
-      const keep = conflict ? await draftConflictBox(fieldLabels(restored.conflicts)) : null;
-      // 按還原之前打的字可能已經存成草稿，把舊草稿放回去；不然還原後直接離開，舊草稿就找不回來
-      await kv.set(DRAFT_KEY, savedDraft);
-      if (conflict) {
-        if (!keep) return;
+      if (restored.conflicts.length) {
+        const keep = await draftConflictBox(fieldLabels(restored.conflicts));
+        if (!keep || !kept.includes(picked)) return; // 先不還原：兩份都留著
         restored = restoreDraft({ ...from, keepPhone: keep === 'theirs' });
       }
-      draft = restored.draft === savedDraft.data ? savedDraft.data : toForm(restored.draft);
+      // 還原前已經打的內容換它留著，之後還能還原回來
+      kept = [mine, ...kept].filter((d) => d && d !== picked && hasEdits(d));
+      mine = picked;
+      storeDrafts();
+      const asIs = restored.draft === picked.data;
+      draft = asIs ? picked.data : toForm(restored.draft);
       base = restored.base;
       draft.debrief = debriefForEdit(draft.debrief);
       // 看不懂的座標：原樣還原時套回欄位。和手機上的案件合併過就不套用，位置可能不同，也可能蓋住較新的座標，改列出來請使用者確認
-      const bad = savedDraft.bad || [];
-      if (restored.draft === savedDraft.data) for (const { path, text } of bad) badCoords.set(getPath(draft, path) || {}, text);
-      else notRestored = bad.map(({ path, label, text }) => {
-        const row = /\.\d+$/.test(path) ? getPath(savedDraft.data, path) : null;
+      const bad = picked.bad || [];
+      notRestored = picked.unread || [];
+      if (asIs) for (const { path, text } of bad) badCoords.set(getPath(draft, path) || {}, text);
+      else notRestored = notRestored.concat(bad.map(({ path, label, text }) => {
+        const row = /\.\d+$/.test(path) ? getPath(picked.data, path) : null;
         return `${row ? `${fieldLabels([{ path: path.split('.') }])[0]}${row.name ? `（${row.name}）` : ''}` : label}：${text}`;
-      });
-      restoreOffer = false;
+      }));
       return draw();
     }
-    if (b.id === 'discard') {
-      restoreOffer = false;
-      await kv.del(DRAFT_KEY);
+    if (b.dataset.discard) {
+      kept.splice(+b.dataset.discard, 1);
+      storeDrafts();
+      return draw();
+    }
+    if (b.id === 'unreadOk') {
+      notRestored = [];
+      saveDraft();
       return draw();
     }
 
@@ -628,7 +717,9 @@ export async function render(el, app) {
         draw(); // 留在這一頁，草稿也還在
         return toast(r.reason, 8000);
       }
-      await kv.del(DRAFT_KEY);
+      closed = true;
+      mine = null;
+      await storeDrafts();
       await app.select(out.id);
       toast(r.uploaded ? '已儲存並上傳' : r.reason, r.uploaded ? 2400 : 6000);
       if (backTo) location.hash = `#/summary?at=${encodeURIComponent(backTo)}`;
@@ -642,7 +733,7 @@ export function destroy() {
   renderToken++;
   stopPhotos?.();
   stopPhotos = null;
-  stopTaps?.();
-  stopTaps = null;
+  leave?.();
+  leave = null;
   releaseUrls();
 }

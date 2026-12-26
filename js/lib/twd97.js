@@ -125,6 +125,7 @@ export function parseCoordinate(input) {
   const text = toHalfWidth(input).replace(/[‘’]/g, "'").replace(/[“”]/g, '"'); // iOS 會自動換成彎引號
   const dms = parseDMS(text);
   if (dms !== undefined) return dms;
+  if (/\d\.\d+\.\d/.test(text)) return null; // 「25.03121.53」漏打逗號，分不出是哪兩個數字
   const nums = text.match(/-?\d+(?:\.\d+)?/g);
   if (!nums || nums.length < 2) return null;
   // 「25 01 46 121 32 07」「25,03,121,53」：數字太多又不是小數，分不清楚就不猜。「25.03, 121.53, 350」後面帶高度可以
@@ -135,6 +136,9 @@ export function parseCoordinate(input) {
   if (q > 100000 && q < 400000 && p > 2400000 && p < 2800000) return { ...twd97ToWgs84(q, p), source: 'twd97' };
   return null;
 }
+
+// 台灣本島與離島（含金門、馬祖、澎湖、蘭嶼）的大致範圍。範圍外多半是打錯，提醒使用者確認，不擋
+export const nearTaiwan = (lat, lng) => lat >= 21.5 && lat <= 26.8 && lng >= 118 && lng <= 122.8;
 
 // 兩點大圓距離（公尺）
 export function distance(lat1, lng1, lat2, lng2) {
